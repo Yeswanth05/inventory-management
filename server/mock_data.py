@@ -35,5 +35,16 @@ recent_transactions = load_json_file('transactions.json')
 # Load purchase orders
 purchase_orders = load_json_file('purchase_orders.json')
 
+# Restocking: submitted restock orders live only in memory for the life of the
+# process. Kept as its own list (never appended into purchase_orders) because
+# get_backlog() in main.py indexes purchase_orders entries with po["backlog_item_id"]
+# directly - a restock order dict has no such key and would raise a KeyError there.
+restock_orders = []
+
+# Tasks created via the "My Tasks" profile dropdown. Separate from the 4 mock
+# tasks hardcoded in client/src/composables/useAuth.js - the frontend merges
+# both lists client-side, so this only needs to hold user-created tasks.
+tasks = []
+
 # All data is now loaded from JSON files in the data/ directory
 # This allows for easier maintenance and updates of the sample data

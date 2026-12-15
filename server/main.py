@@ -1,8 +1,11 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
 from pydantic import BaseModel
-from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
+import uuid
+from datetime import datetime, timedelta, timezone
+from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders, restock_orders, tasks
+from restocking import allocate_budget
 
 app = FastAPI(title="Factory Inventory Management System")
 
@@ -89,6 +92,9 @@ class DemandForecast(BaseModel):
     forecasted_demand: int
     trend: str
     period: str
+    unit_cost: float
+    category: Optional[str] = None
+    warehouse: Optional[str] = None
 
 class BacklogItem(BaseModel):
     id: str
@@ -119,6 +125,64 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+# Restocking models - intentionally separate from PurchaseOrder/CreatePurchaseOrderRequest
+# above, which are defined but not wired to any route. The restocking feature covers
+# multiple items per order (not a single backlog_item_id), so it gets its own shapes
+# rather than overloading those unused ones.
+class RestockRecommendationItem(BaseModel):
+    item_sku: str
+    item_name: str
+    category: Optional[str] = None
+    warehouse: Optional[str] = None
+    trend: str
+    current_demand: int
+    forecasted_demand: int
+    demand_gap: int
+    unit_cost: float
+    recommended_quantity: int
+    line_total: float
+
+class RestockRecommendationResponse(BaseModel):
+    budget: float
+    total_cost: float
+    remaining_budget: float
+    items: List[RestockRecommendationItem]
+
+class RestockOrderRequest(BaseModel):
+    budget: float
+
+class RestockOrderLineItem(BaseModel):
+    item_sku: str
+    item_name: str
+    quantity: int
+    unit_cost: float
+    line_total: float
+
+class RestockOrder(BaseModel):
+    id: str
+    created_date: str
+    expected_delivery_date: str
+    lead_time_days: int
+    budget: float
+    items: List[RestockOrderLineItem]
+    total_cost: float
+    status: str
+
+# Tasks models - the "My Tasks" profile dropdown feature. Field names deliberately
+# match the frontend's camelCase payload (dueDate) rather than this file's usual
+# snake_case, since TasksModal.vue/App.vue are the only consumers of this shape.
+class Task(BaseModel):
+    id: str
+    title: str
+    priority: str
+    dueDate: str
+    status: str
+
+class CreateTaskRequest(BaseModel):
+    title: str
+    priority: str
+    dueDate: str
 
 # API endpoints
 @app.get("/")
@@ -165,6 +229,100 @@ def get_order(order_id: str):
 def get_demand_forecasts():
     """Get demand forecasts"""
     return demand_forecasts
+
+# Fixed lead time for every submitted restock order - see CLAUDE.md decision log
+# for this feature: deliberately not per-item or randomized.
+RESTOCK_LEAD_TIME_DAYS = 7
+
+@app.get("/api/restocking/recommendations", response_model=RestockRecommendationResponse)
+def get_restocking_recommendations(budget: float = Query(..., ge=0)):
+    """Recommend which demand-forecast items to restock within a given budget.
+
+    Greedily allocates the budget across items ranked by urgency (rising demand
+    first, then by the size of the forecast-vs-current gap).
+    """
+    return allocate_budget(demand_forecasts, budget)
+
+@app.post("/api/restocking/orders", response_model=RestockOrder, status_code=201)
+def create_restock_order(request: RestockOrderRequest):
+    """Submit a restock order for the given budget.
+
+    Recomputes the allocation server-side from the budget alone rather than
+    trusting any client-supplied line items/prices - allocate_budget() is the
+    single source of truth for what gets ordered and at what cost.
+    """
+    if request.budget <= 0:
+        raise HTTPException(status_code=400, detail="Budget must be greater than 0")
+
+    allocation = allocate_budget(demand_forecasts, request.budget)
+    if not allocation["items"]:
+        raise HTTPException(status_code=400, detail="Budget too low to restock any item")
+
+    created = datetime.now(timezone.utc)
+    expected_delivery = created + timedelta(days=RESTOCK_LEAD_TIME_DAYS)
+
+    order = {
+        "id": f"RO-{uuid.uuid4().hex[:8].upper()}",
+        "created_date": created.isoformat(),
+        "expected_delivery_date": expected_delivery.isoformat(),
+        "lead_time_days": RESTOCK_LEAD_TIME_DAYS,
+        "budget": request.budget,
+        "items": [
+            {
+                "item_sku": item["item_sku"],
+                "item_name": item["item_name"],
+                "quantity": item["recommended_quantity"],
+                "unit_cost": item["unit_cost"],
+                "line_total": item["line_total"],
+            }
+            for item in allocation["items"]
+        ],
+        "total_cost": allocation["total_cost"],
+        "status": "Submitted",
+    }
+    restock_orders.append(order)
+    return order
+
+@app.get("/api/restocking/orders", response_model=List[RestockOrder])
+def get_restock_orders():
+    """Get all submitted restock orders (shown in the Orders tab's Submitted Orders section)"""
+    return restock_orders
+
+@app.get("/api/tasks", response_model=List[Task])
+def get_tasks():
+    """Get all API-backed tasks (the profile dropdown merges these with its own hardcoded mock tasks client-side)"""
+    return tasks
+
+@app.post("/api/tasks", response_model=Task, status_code=201)
+def create_task(request: CreateTaskRequest):
+    """Create a new task, defaulting to pending status"""
+    task = {
+        "id": f"TSK-{uuid.uuid4().hex[:8].upper()}",
+        "title": request.title,
+        "priority": request.priority,
+        "dueDate": request.dueDate,
+        "status": "pending",
+    }
+    tasks.append(task)
+    return task
+
+@app.delete("/api/tasks/{task_id}")
+def delete_task(task_id: str):
+    """Delete a task by id"""
+    index = next((i for i, t in enumerate(tasks) if t["id"] == task_id), None)
+    if index is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    tasks.pop(index)
+    return {"message": "Task deleted"}
+
+@app.patch("/api/tasks/{task_id}", response_model=Task)
+def toggle_task(task_id: str):
+    """Toggle a task between pending and completed status"""
+    task = next((t for t in tasks if t["id"] == task_id), None)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    task["status"] = "completed" if task["status"] == "pending" else "pending"
+    return task
 
 @app.get("/api/backlog", response_model=List[BacklogItem])
 def get_backlog():
